@@ -12,6 +12,14 @@
 (define-constant MAX-PERMISSION-DURATION u525600)
 (define-constant EMERGENCY-DURATION u144)
 
+(define-constant ERR-CONSENT-NOT-FOUND (err u109))
+(define-constant ERR-ALREADY-SIGNED (err u110))
+(define-constant ERR-CONSENT-EXPIRED (err u111))
+(define-constant ERR-INSUFFICIENT-SIGNATURES (err u112))
+(define-constant ERR-INVALID-SIGNER (err u113))
+
+(define-constant CONSENT-EXPIRY-BLOCKS u1440)
+
 (define-data-var emergency-access-active bool false)
 (define-data-var emergency-declared-at uint u0)
 
@@ -283,4 +291,117 @@
 
 (define-read-only (get-current-stacks-block-height)
   (ok stacks-block-height)
+)
+
+
+(define-map consent-proposals
+  uint
+  {
+    patient: principal,
+    procedure: (string-ascii 100),
+    provider: principal,
+    required-signatures: uint,
+    created-at: uint,
+    expires-at: uint,
+    finalized: bool
+  }
+)
+
+(define-map consent-signatures
+  {proposal-id: uint, signer: principal}
+  {
+    signed-at: uint,
+    signature-hash: (string-ascii 64)
+  }
+)
+
+(define-data-var next-consent-id uint u1)
+
+(define-public (create-consent-proposal 
+  (procedure (string-ascii 100))
+  (provider principal)
+  (required-signatures uint)
+)
+  (let (
+    (patient tx-sender)
+    (proposal-id (var-get next-consent-id))
+    (current-block stacks-block-height)
+    (expires-at (+ current-block CONSENT-EXPIRY-BLOCKS))
+  )
+    (asserts! (is-some (map-get? patients patient)) ERR-PATIENT-NOT-FOUND)
+    (asserts! (is-some (map-get? healthcare-providers provider)) ERR-PROVIDER-NOT-FOUND)
+    (asserts! (> required-signatures u0) ERR-INVALID-DURATION)
+    
+    (map-set consent-proposals proposal-id {
+      patient: patient,
+      procedure: procedure,
+      provider: provider,
+      required-signatures: required-signatures,
+      created-at: current-block,
+      expires-at: expires-at,
+      finalized: false
+    })
+    (var-set next-consent-id (+ proposal-id u1))
+    (ok proposal-id)
+  )
+)
+
+(define-public (sign-consent-proposal (proposal-id uint) (signature-hash (string-ascii 64)))
+  (let (
+    (signer tx-sender)
+    (proposal (map-get? consent-proposals proposal-id))
+    (current-block stacks-block-height)
+  )
+    (asserts! (is-some proposal) ERR-CONSENT-NOT-FOUND)
+    (let ((prop (unwrap-panic proposal)))
+      (asserts! (< current-block (get expires-at prop)) ERR-CONSENT-EXPIRED)
+      (asserts! (not (get finalized prop)) ERR-CONSENT-EXPIRED)
+      (asserts! (is-none (map-get? consent-signatures {proposal-id: proposal-id, signer: signer})) ERR-ALREADY-SIGNED)
+      
+      (map-set consent-signatures {proposal-id: proposal-id, signer: signer} {
+        signed-at: current-block,
+        signature-hash: signature-hash
+      })
+      (ok true)
+    )
+  )
+)
+
+(define-public (finalize-consent (proposal-id uint))
+  (let (
+    (proposal (map-get? consent-proposals proposal-id))
+    (current-block stacks-block-height)
+  )
+    (asserts! (is-some proposal) ERR-CONSENT-NOT-FOUND)
+    (let ((prop (unwrap-panic proposal)))
+      (asserts! (< current-block (get expires-at prop)) ERR-CONSENT-EXPIRED)
+      (asserts! (not (get finalized prop)) ERR-CONSENT-EXPIRED)
+      (asserts! (is-eq tx-sender (get provider prop)) ERR-NOT-AUTHORIZED)
+      
+      (map-set consent-proposals proposal-id 
+        (merge prop {finalized: true})
+      )
+      (ok true)
+    )
+  )
+)
+
+(define-read-only (get-consent-proposal (proposal-id uint))
+  (map-get? consent-proposals proposal-id)
+)
+
+(define-read-only (get-consent-signature (proposal-id uint) (signer principal))
+  (map-get? consent-signatures {proposal-id: proposal-id, signer: signer})
+)
+
+(define-read-only (is-consent-valid (proposal-id uint))
+  (let ((proposal (map-get? consent-proposals proposal-id)))
+    (match proposal
+      prop (and 
+             (get finalized prop)
+             (< stacks-block-height (get expires-at prop))
+           )
+      false
+    )
+  )
 )
