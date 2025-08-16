@@ -23,6 +23,10 @@
 (define-data-var emergency-access-active bool false)
 (define-data-var emergency-declared-at uint u0)
 
+(define-constant ERR-INVALID-RATING (err u114))
+(define-constant ERR-RATING-EXISTS (err u115))
+(define-constant ERR-NO-ACCESS-HISTORY (err u116))
+
 (define-map patients 
   principal 
   {
@@ -403,5 +407,97 @@
            )
       false
     )
+  )
+)
+
+
+(define-map provider-ratings
+  {provider: principal, patient: principal}
+  {
+    rating: uint,
+    feedback: (string-ascii 200),
+    rated-at: uint,
+    access-log-id: uint
+  }
+)
+
+(define-map provider-reputation
+  principal
+  {
+    total-ratings: uint,
+    total-score: uint,
+    average-rating: uint,
+    total-access-count: uint,
+    last-updated: uint
+  }
+)
+
+(define-public (submit-provider-rating 
+  (provider principal) 
+  (rating uint) 
+  (feedback (string-ascii 200))
+  (access-log-id uint)
+)
+  (let (
+    (patient tx-sender)
+    (access-log (map-get? access-logs access-log-id))
+    (existing-rating (map-get? provider-ratings {provider: provider, patient: patient}))
+  )
+    (asserts! (is-some (map-get? patients patient)) ERR-PATIENT-NOT-FOUND)
+    (asserts! (is-some (map-get? healthcare-providers provider)) ERR-PROVIDER-NOT-FOUND)
+    (asserts! (and (>= rating u1) (<= rating u5)) ERR-INVALID-RATING)
+    (asserts! (is-some access-log) ERR-NO-ACCESS-HISTORY)
+    (asserts! (is-none existing-rating) ERR-RATING-EXISTS)
+    
+    (let ((log (unwrap-panic access-log)))
+      (asserts! (is-eq (get patient log) patient) ERR-NOT-AUTHORIZED)
+      (asserts! (is-eq (get provider log) provider) ERR-NOT-AUTHORIZED)
+      
+      (map-set provider-ratings {provider: provider, patient: patient} {
+        rating: rating,
+        feedback: feedback,
+        rated-at: stacks-block-height,
+        access-log-id: access-log-id
+      })
+      
+      (update-provider-reputation provider rating)
+    )
+  )
+)
+
+(define-private (update-provider-reputation (provider principal) (new-rating uint))
+  (let ((current-rep (default-to 
+    {total-ratings: u0, total-score: u0, average-rating: u0, total-access-count: u0, last-updated: u0}
+    (map-get? provider-reputation provider))))
+    
+    (let (
+      (new-total-ratings (+ (get total-ratings current-rep) u1))
+      (new-total-score (+ (get total-score current-rep) new-rating))
+      (new-average (/ new-total-score new-total-ratings))
+    )
+      (map-set provider-reputation provider {
+        total-ratings: new-total-ratings,
+        total-score: new-total-score,
+        average-rating: new-average,
+        total-access-count: (get total-access-count current-rep),
+        last-updated: stacks-block-height
+      })
+      (ok true)
+    )
+  )
+)
+
+(define-read-only (get-provider-rating (provider principal) (patient principal))
+  (map-get? provider-ratings {provider: provider, patient: patient})
+)
+
+(define-read-only (get-provider-reputation (provider principal))
+  (map-get? provider-reputation provider)
+)
+
+(define-read-only (get-provider-average-rating (provider principal))
+  (match (map-get? provider-reputation provider)
+    rep (ok (get average-rating rep))
+    (ok u0)
   )
 )
