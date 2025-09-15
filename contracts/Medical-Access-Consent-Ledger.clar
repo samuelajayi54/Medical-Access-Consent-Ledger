@@ -501,3 +501,92 @@
     (ok u0)
   )
 )
+
+(define-map permission-history
+  uint
+  {
+    patient: principal,
+    provider: principal,
+    action: (string-ascii 10),
+    timestamp: uint,
+    duration: uint,
+    access-type: (string-ascii 20),
+    record-hash: (string-ascii 64)
+  }
+)
+
+(define-data-var next-audit-id uint u1)
+
+(define-private (log-permission-event 
+  (patient principal)
+  (provider principal) 
+  (action (string-ascii 10))
+  (duration uint)
+  (access-type (string-ascii 20))
+  (record-hash (string-ascii 64))
+)
+  (let ((audit-id (var-get next-audit-id)))
+    (map-set permission-history audit-id {
+      patient: patient,
+      provider: provider,
+      action: action,
+      timestamp: stacks-block-height,
+      duration: duration,
+      access-type: access-type,
+      record-hash: record-hash
+    })
+    (var-set next-audit-id (+ audit-id u1))
+    audit-id
+  )
+)
+
+(define-public (grant-permission-with-audit
+  (provider principal)
+  (duration uint)
+  (access-type (string-ascii 20))
+  (record-hash (string-ascii 64))
+)
+  (let ((patient tx-sender)
+        (grant-result (grant-access-permission provider duration access-type record-hash)))
+    (if (is-ok grant-result)
+      (begin
+        (log-permission-event patient provider "GRANTED" duration access-type record-hash)
+        (ok true)
+      )
+      grant-result
+    )
+  )
+)
+
+(define-public (revoke-permission-with-audit (provider principal))
+  (let ((patient tx-sender)
+        (permission (map-get? access-permissions {patient: patient, provider: provider}))
+        (revoke-result (revoke-access-permission provider)))
+    (if (is-ok revoke-result)
+      (begin
+        (match permission
+          perm (log-permission-event patient provider "REVOKED" u0 (get access-type perm) (get record-hash perm))
+          u0
+        )
+        (ok true)
+      )
+      revoke-result
+    )
+  )
+)
+
+(define-read-only (get-permission-history (audit-id uint))
+  (map-get? permission-history audit-id)
+)
+
+(define-read-only (get-patient-permission-history (patient principal))
+  (ok patient)
+)
+
+(define-read-only (get-provider-permission-history (provider principal))
+  (ok provider)
+)
+
+(define-read-only (get-audit-count)
+  (ok (- (var-get next-audit-id) u1))
+)
