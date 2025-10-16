@@ -27,6 +27,11 @@
 (define-constant ERR-RATING-EXISTS (err u115))
 (define-constant ERR-NO-ACCESS-HISTORY (err u116))
 
+(define-constant ERR-DELEGATION-NOT-FOUND (err u117))
+(define-constant ERR-DELEGATION-EXPIRED (err u118))
+(define-constant ERR-DELEGATION-EXISTS (err u119))
+(define-constant MAX-DELEGATION-DURATION u525600)
+
 (define-map patients 
   principal 
   {
@@ -589,4 +594,125 @@
 
 (define-read-only (get-audit-count)
   (ok (- (var-get next-audit-id) u1))
+)
+
+(define-map delegations
+  {patient: principal, representative: principal}
+  {
+    granted-at: uint,
+    expires-at: uint,
+    active: bool
+  }
+)
+
+(define-data-var next-delegation-id uint u1)
+
+(define-public (delegate-permission-authority 
+  (representative principal) 
+  (duration uint)
+)
+  (let (
+    (patient tx-sender)
+    (current-block stacks-block-height)
+    (expires-at (+ current-block duration))
+  )
+    (asserts! (is-some (map-get? patients patient)) ERR-PATIENT-NOT-FOUND)
+    (asserts! (<= duration MAX-DELEGATION-DURATION) ERR-INVALID-DURATION)
+    (asserts! (> duration u0) ERR-INVALID-DURATION)
+    
+    (map-set delegations {patient: patient, representative: representative} {
+      granted-at: current-block,
+      expires-at: expires-at,
+      active: true
+    })
+    (ok true)
+  )
+)
+
+(define-public (revoke-delegation (representative principal))
+  (let ((patient tx-sender))
+    (asserts! (is-some (map-get? delegations {patient: patient, representative: representative})) ERR-DELEGATION-NOT-FOUND)
+    (map-set delegations {patient: patient, representative: representative}
+      (merge 
+        (unwrap-panic (map-get? delegations {patient: patient, representative: representative}))
+        {active: false}
+      )
+    )
+    (ok true)
+  )
+)
+
+(define-private (check-delegation (patient principal) (representative principal))
+  (let ((delegation (map-get? delegations {patient: patient, representative: representative})))
+    (match delegation
+      del (and 
+            (get active del)
+            (< stacks-block-height (get expires-at del))
+          )
+      false
+    )
+  )
+)
+
+(define-public (grant-permission-as-representative
+  (patient principal)
+  (provider principal)
+  (duration uint)
+  (access-type (string-ascii 20))
+  (record-hash (string-ascii 64))
+)
+  (let ((representative tx-sender))
+    (asserts! (check-delegation patient representative) ERR-DELEGATION-NOT-FOUND)
+    (grant-access-permission-internal patient provider duration access-type record-hash)
+  )
+)
+
+(define-private (grant-access-permission-internal
+  (patient principal)
+  (provider principal)
+  (duration uint)
+  (access-type (string-ascii 20))
+  (record-hash (string-ascii 64))
+)
+  (let (
+    (current-block stacks-block-height)
+    (expires-at (+ current-block duration))
+  )
+    (asserts! (is-some (map-get? patients patient)) ERR-PATIENT-NOT-FOUND)
+    (asserts! (is-some (map-get? healthcare-providers provider)) ERR-PROVIDER-NOT-FOUND)
+    (asserts! (<= duration MAX-PERMISSION-DURATION) ERR-INVALID-DURATION)
+    (asserts! (> duration u0) ERR-INVALID-DURATION)
+    
+    (map-set access-permissions {patient: patient, provider: provider} {
+      granted-at: current-block,
+      expires-at: expires-at,
+      access-type: access-type,
+      record-hash: record-hash,
+      active: true
+    })
+    (ok true)
+  )
+)
+
+(define-public (revoke-permission-as-representative (patient principal) (provider principal))
+  (let ((representative tx-sender))
+    (asserts! (check-delegation patient representative) ERR-DELEGATION-NOT-FOUND)
+    (asserts! (is-some (map-get? access-permissions {patient: patient, provider: provider})) ERR-PERMISSION-NOT-FOUND)
+    
+    (map-set access-permissions {patient: patient, provider: provider}
+      (merge 
+        (unwrap-panic (map-get? access-permissions {patient: patient, provider: provider}))
+        {active: false}
+      )
+    )
+    (ok true)
+  )
+)
+
+(define-read-only (get-delegation (patient principal) (representative principal))
+  (map-get? delegations {patient: patient, representative: representative})
+)
+
+(define-read-only (check-delegation-status (patient principal) (representative principal))
+  (check-delegation patient representative)
 )
