@@ -32,6 +32,11 @@
 (define-constant ERR-DELEGATION-EXISTS (err u119))
 (define-constant MAX-DELEGATION-DURATION u525600)
 
+(define-constant ERR-PRESCRIPTION-NOT-FOUND (err u120))
+(define-constant ERR-PRESCRIPTION-EXPIRED (err u121))
+(define-constant ERR-PRESCRIPTION-REVOKED (err u122))
+(define-constant ERR-ALREADY-DISPENSED (err u123))
+
 (define-map patients 
   principal 
   {
@@ -715,4 +720,124 @@
 
 (define-read-only (check-delegation-status (patient principal) (representative principal))
   (check-delegation patient representative)
+)
+
+(define-map prescriptions
+  uint
+  {
+    patient: principal,
+    provider: principal,
+    medication: (string-ascii 100),
+    dosage: (string-ascii 50),
+    quantity: uint,
+    issued-at: uint,
+    expires-at: uint,
+    prescription-hash: (string-ascii 64),
+    dispensed: bool,
+    revoked: bool
+  }
+)
+
+(define-map pharmacy-verifications
+  {prescription-id: uint, pharmacy: principal}
+  {
+    dispensed-at: uint,
+    pharmacist: principal,
+    verification-hash: (string-ascii 64)
+  }
+)
+
+(define-data-var next-prescription-id uint u1)
+
+(define-public (authorize-prescription
+  (patient principal)
+  (medication (string-ascii 100))
+  (dosage (string-ascii 50))
+  (quantity uint)
+  (duration uint)
+  (prescription-hash (string-ascii 64))
+)
+  (let (
+    (provider tx-sender)
+    (prescription-id (var-get next-prescription-id))
+    (current-block stacks-block-height)
+    (expires-at (+ current-block duration))
+  )
+    (asserts! (is-some (map-get? healthcare-providers provider)) ERR-PROVIDER-NOT-FOUND)
+    (asserts! (is-some (map-get? patients patient)) ERR-PATIENT-NOT-FOUND)
+    (asserts! (> quantity u0) ERR-INVALID-DURATION)
+    (asserts! (> duration u0) ERR-INVALID-DURATION)
+    
+    (map-set prescriptions prescription-id {
+      patient: patient,
+      provider: provider,
+      medication: medication,
+      dosage: dosage,
+      quantity: quantity,
+      issued-at: current-block,
+      expires-at: expires-at,
+      prescription-hash: prescription-hash,
+      dispensed: false,
+      revoked: false
+    })
+    (var-set next-prescription-id (+ prescription-id u1))
+    (ok prescription-id)
+  )
+)
+
+(define-public (verify-and-dispense
+  (prescription-id uint)
+  (verification-hash (string-ascii 64))
+)
+  (let (
+    (pharmacy tx-sender)
+    (prescription (map-get? prescriptions prescription-id))
+    (current-block stacks-block-height)
+  )
+    (asserts! (is-some prescription) ERR-PRESCRIPTION-NOT-FOUND)
+    (let ((rx (unwrap-panic prescription)))
+      (asserts! (not (get dispensed rx)) ERR-ALREADY-DISPENSED)
+      (asserts! (not (get revoked rx)) ERR-PRESCRIPTION-REVOKED)
+      (asserts! (< current-block (get expires-at rx)) ERR-PRESCRIPTION-EXPIRED)
+      
+      (map-set pharmacy-verifications {prescription-id: prescription-id, pharmacy: pharmacy} {
+        dispensed-at: current-block,
+        pharmacist: pharmacy,
+        verification-hash: verification-hash
+      })
+      
+      (map-set prescriptions prescription-id (merge rx {dispensed: true}))
+      (ok true)
+    )
+  )
+)
+
+(define-public (revoke-prescription (prescription-id uint))
+  (let ((prescription (map-get? prescriptions prescription-id)))
+    (asserts! (is-some prescription) ERR-PRESCRIPTION-NOT-FOUND)
+    (let ((rx (unwrap-panic prescription)))
+      (asserts! (is-eq tx-sender (get provider rx)) ERR-NOT-AUTHORIZED)
+      (asserts! (not (get dispensed rx)) ERR-ALREADY-DISPENSED)
+      
+      (map-set prescriptions prescription-id (merge rx {revoked: true}))
+      (ok true)
+    )
+  )
+)
+
+(define-read-only (get-prescription (prescription-id uint))
+  (map-get? prescriptions prescription-id)
+)
+
+(define-read-only (check-prescription-status (prescription-id uint))
+  (let ((prescription (map-get? prescriptions prescription-id)))
+    (match prescription
+      rx (and
+           (not (get dispensed rx))
+           (not (get revoked rx))
+           (< stacks-block-height (get expires-at rx))
+         )
+      false
+    )
+  )
 )
